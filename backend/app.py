@@ -120,14 +120,6 @@ def init_db():
     for field in ("audio","video"):
         con.execute(f"CREATE INDEX IF NOT EXISTS lesson_{field} ON lessons(json_extract(data,'$.{field}'))")
     cols = {r[1] for r in con.execute("PRAGMA table_info(users)")}
-    for field in ("photo","mentor"):
-        if field not in cols:con.execute(f"ALTER TABLE users ADD COLUMN {field} TEXT DEFAULT ''")
-    if "runs" not in {r[1] for r in con.execute("PRAGMA table_info(topic_state)")}:
-        con.execute("ALTER TABLE topic_state ADD COLUMN runs INTEGER DEFAULT 0")
-        con.execute("UPDATE topic_state SET runs=attempts")
-    if "coins" not in {r[1] for r in con.execute("PRAGMA table_info(submissions)")}:
-        con.execute("ALTER TABLE submissions ADD COLUMN coins INTEGER")
-        con.execute("UPDATE submissions SET coins=score WHERE status='approved'")
     for col in ("access_start", "access_end"):
         if col not in cols: con.execute(f"ALTER TABLE users ADD COLUMN {col} INTEGER")
     for topic, lesson in json.loads((BASE / "lesson_seed.json").read_text(encoding="utf-8")).items():
@@ -160,6 +152,18 @@ def init_db():
                     for t in p.get("done", []):
                         con.execute("INSERT OR IGNORE INTO topic_state(phone,topic,passed,done) VALUES(?,?,1,1)",
                                     (phone, t))
+    # Bootstrap the owner from private deployment environment variables.
+    admin_phone = os.getenv("ADMIN_PHONE", "").strip()
+    admin_password = os.getenv("ADMIN_PASSWORD", "")
+    if admin_password:
+        if not 12 <= len(admin_password) <= 128:
+            raise RuntimeError("ADMIN_PASSWORD must contain 12-128 characters")
+        admin_name = os.getenv("ADMIN_NAME", "Admin").strip() or "Admin"
+        existing = con.execute("SELECT password_hash FROM users WHERE phone=?", (OWNER,)).fetchone()
+        pw_hash = existing[0] if existing and check_password_hash(existing[0], admin_password) else generate_password_hash(admin_password)
+        con.execute("""INSERT INTO users(phone,name,role,password_hash,created) VALUES(?,?,'admin',?,?)
+            ON CONFLICT(phone) DO UPDATE SET name=excluded.name,role='admin',blocked=0,password_hash=excluded.password_hash""", (OWNER, admin_name, pw_hash, now()))
+        print("SAIKO EDU: Admin account ready", flush=True)
     con.execute("UPDATE users SET name='Admin' WHERE role='admin' AND name=''")
     con.commit()
     con.close()
@@ -314,10 +318,10 @@ def login():
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         abort(400)
-    code = re.sub(r"\D", "", str(data.get("code", "")))[:4]
+    code = re.sub(r"\D", "", str(data.get("code", "998")))[:4]
     number = re.sub(r"\D", "", str(data.get("number", "")))[:15]
     password = str(data.get("password", ""))[:128]
-    phone = make_phone(code,number) or ""
+    phone = make_phone(code or "998",number) or ""
     keys = [f"ip:{request.remote_addr}", f"phone:{phone}"]
     if any(len(recent_fails(k)) >= MAX_TRIES_LOGIN for k in keys):
         return jsonify(error="Juda ko'p urinish. 15 daqiqadan keyin qayta urinib ko'ring."), 429
@@ -398,58 +402,11 @@ def streak_of(phone):
     return n
 
 
-def leaderboard(limit=-1):
-    return rows("""SELECT u.phone,u.name,u.photo,u.mentor,COALESCE((SELECT sum(delta) FROM points WHERE phone=u.phone),0) xp,
-        (SELECT COUNT(*) FROM topic_state WHERE phone=u.phone AND done=1) done,
-        (SELECT COUNT(*) FROM submissions WHERE phone=u.phone AND status='approved') works,
-        (SELECT COUNT(*) FROM points WHERE phone=u.phone AND reason LIKE 'Test: %') tests
-        FROM users u WHERE role='user' AND blocked=0 ORDER BY xp DESC,u.created,u.phone LIMIT ?""",limit)
+def leaderboard(limit=10):
+    return rows("""SELECT u.phone, u.name, COALESCE(SUM(p.delta),0) xp FROM users u
+                   LEFT JOIN points p ON p.phone=u.phone WHERE u.role='user' AND u.blocked=0
+                   GROUP BY u.phone ORDER BY xp DESC, u.created LIMIT ?""", limit)
 
-def standings(phone):
-    board=leaderboard()
-    for i,b in enumerate(board):
-        b["name"]=label(b)
-        b["me"]=b.pop("phone")==phone
-        b["rank"]=i+1
-        b["mentor"]=b["mentor"] or "Saidbek · Saiko"
-    return board
-
-@app.get("/api/standings")
-def stats():
-    actor=current()
-    return jsonify(board=standings(actor["phone"]))
-
-@app.post("/api/admin/student/<phone>/profile")
-def set_profile(phone):
-    require_admin()
-    u=student_or_404(phone)
-    photo=u["photo"]
-    mentor=request.form.get("mentor",u["mentor"]).strip()[:60]
-    f=request.files.get("photo")
-    if f:
-        from PIL import Image, ImageOps
-        from io import BytesIO
-        data=f.stream.read(5*1024*1024+1)
-        if len(data)>5*1024*1024:return jsonify(error="Rasm 5 MB dan kichik bo‘lsin"),400
-        try:
-            with Image.open(BytesIO(data),formats=("PNG","JPEG","WEBP")) as im:
-                if im.width*im.height>16000000:abort(400)
-                pic=ImageOps.fit(ImageOps.exif_transpose(im).convert("RGB"),(256,256))
-        except (ValueError,OSError,Image.DecompressionBombError):abort(400)
-        photo=uuid.uuid4().hex+".webp"
-        pic.save(UPLOADS/photo,quality=85)
-    elif request.form.get("remove")=="1":photo=""
-    run("UPDATE users SET mentor=?,photo=? WHERE phone=?",mentor,photo,phone)
-    if u["photo"] and u["photo"]!=photo:(UPLOADS/u["photo"]).unlink(missing_ok=True)
-    return jsonify(ok=True)
-
-@app.get("/api/avatar/<name>")
-def avatar(name):
-    current()
-    if not re.fullmatch("[0-9a-f]{32}[.]webp",name) or not row("SELECT 1 FROM users WHERE photo=?",name):abort(404)
-    res=send_from_directory(UPLOADS,name)
-    res.headers["Cache-Control"]="private, max-age=300"
-    return res
 
 @app.get("/api/state")
 def state():
@@ -458,15 +415,15 @@ def state():
     if expired(u): return jsonify(expired=True, courses=[], topics={})
     run("INSERT OR IGNORE INTO days VALUES(?,?)", phone, today())
     xp = xp_of(phone)
-    board = standings(phone)
-    rank = next((i + 1 for i, b in enumerate(board) if b["me"]), None)
-    subs = rows("""SELECT id,topic,status,score,coins,comment,created,seen FROM submissions
+    board = leaderboard(50)
+    rank = next((i + 1 for i, b in enumerate(board) if b["phone"] == phone), None)
+    subs = rows("""SELECT id,topic,status,score,comment,created,seen FROM submissions
                    WHERE phone=? ORDER BY id DESC LIMIT 50""", phone)
     return jsonify(
         access_end=u["access_end"], courses=assigned_courses(phone), topics={t:v for t,v in topic_statuses(phone).items() if v["status"]!="locked"}, xp=xp, level=xp // LEVEL_XP + 1, level_xp=LEVEL_XP,
         streak=streak_of(phone), rank=rank, subs=subs,
         news=[s for s in subs if s["status"] != "pending" and not s["seen"]],
-        board=board,profile={"name":u["name"],"photo":u["photo"],"mentor":u["mentor"] or "Saidbek · Saiko"},
+        board=[{"name": label(b), "xp": b["xp"], "me": b["phone"] == phone} for b in board[:10]],
     )
 
 
@@ -479,7 +436,7 @@ def start_test():
     if not info or info["status"]!="open" or not info["has_test"] or not info["tries_left"]:
         return jsonify(error="Test yopiq yoki jon qolmadi."),409
     token=secrets.token_hex(24)
-    db().execute("INSERT INTO topic_state(phone,topic,attempts,runs) VALUES(?,?,1,1) ON CONFLICT(phone,topic) DO UPDATE SET attempts=attempts+1,runs=runs+1",(phone,t))
+    db().execute("INSERT INTO topic_state(phone,topic,attempts) VALUES(?,?,1) ON CONFLICT(phone,topic) DO UPDATE SET attempts=attempts+1",(phone,t))
     run("INSERT OR REPLACE INTO sessions_test VALUES(?,?,?)",phone,t,token)
     return jsonify(token=token,lives=info["tries_left"])
 
@@ -510,11 +467,11 @@ def take_test():
     wrong = [i for i, (a, b) in enumerate(zip(given, right)) if a != b]
     score = len(right) - len(wrong)
     passed = score * 100 >= len(right) * 80
-    was = row("SELECT passed,runs FROM topic_state WHERE phone=? AND topic=?", u["phone"], topic)
+    was = row("SELECT passed FROM topic_state WHERE phone=? AND topic=?", u["phone"], topic)
     db().execute("UPDATE topic_state SET best=max(best,?), passed=?,attempts=max(0,attempts-?) WHERE phone=? AND topic=?",(score,int(passed),int(passed),u["phone"],topic))
     xp_gain = 0
     if passed and not (was and was["passed"]):
-        xp_gain = max(1,10-len(wrong)-2*(was["runs"]-1))
+        xp_gain = score * 5
         run("INSERT INTO points(phone,delta,reason,created) VALUES(?,?,?,?)",
             u["phone"], xp_gain, f"Test: {topic}", now())
     db().commit()
@@ -637,7 +594,7 @@ def overview():
 @app.get("/api/admin/students")
 def students():
     require_admin()
-    out = rows("""SELECT u.phone,u.name,u.photo,u.mentor,u.blocked,u.created,u.last_seen,u.access_start,u.access_end,
+    out = rows("""SELECT u.phone,u.name,u.blocked,u.created,u.last_seen,u.access_start,u.access_end,
                   (SELECT MAX(created) FROM submissions WHERE phone=u.phone) latest_work,
                   COALESCE((SELECT SUM(delta) FROM points WHERE phone=u.phone),0) xp,
                   (SELECT COUNT(*) FROM topic_state WHERE phone=u.phone AND done=1) done,
@@ -672,8 +629,8 @@ def add_student():
         if not re.fullmatch("[0-9]{1,4}",str(d["days"])) or not 1<=int(d["days"])<=3650: abort(400)
         start=now()
         end=start+86400*int(d["days"])
-    run("INSERT INTO users(phone,role,password_hash,name,created,access_start,access_end,mentor) VALUES(?,?,?,?,?,?,?,?)",
-        phone, "admin" if d.get("role") == "admin" else "user", generate_password_hash(pw), name, now(),start,end,require_admin()["name"])
+    run("INSERT INTO users(phone,role,password_hash,name,created,access_start,access_end) VALUES(?,?,?,?,?,?,?)",
+        phone, "admin" if d.get("role") == "admin" else "user", generate_password_hash(pw), name, now(),start,end)
     log_event("admin", phone, f"{name} qo'shildi")
     return jsonify(phone=phone, name=name, password=pw)
 
@@ -693,7 +650,7 @@ def student_detail(phone):
     topics = {t: {**v, "attempts": st.get(t, {}).get("attempts", 0), "unlocked": st.get(t, {}).get("unlocked", 0)}
               for t, v in topic_statuses(phone).items()}
     return jsonify(
-        student={**{k: s[k] for k in ("phone", "name", "blocked", "photo","mentor","created", "last_seen")}, "access_start":local_input(s["access_start"]), "access_end":local_input(s["access_end"])},
+        student={**{k: s[k] for k in ("phone", "name", "blocked", "created", "last_seen")}, "access_start":local_input(s["access_start"]), "access_end":local_input(s["access_end"])},
         courses=assigned_courses(phone), xp=xp_of(phone), streak=streak_of(phone), topics=topics, max_tries=MAX_TRIES,
         points=rows("SELECT delta,reason,created FROM points WHERE phone=? ORDER BY id DESC LIMIT 15", phone),
         subs=rows("SELECT id,topic,filename,status,score,created FROM submissions WHERE phone=? ORDER BY id DESC LIMIT 15", phone),
@@ -787,7 +744,7 @@ def student_topic(phone):
         with con:
             con.execute('DELETE FROM submissions WHERE phone=? AND topic=?', (phone, topic))
             con.execute('DELETE FROM points WHERE phone=? AND reason IN (?,?)', (phone, f'Test: {topic}', f'Amaliy ish: {topic}'))
-            con.execute('INSERT INTO topic_state(phone,topic,unlocked) VALUES(?,?,1) ON CONFLICT(phone,topic) DO UPDATE SET unlocked=1,done=0,passed=0,best=0,attempts=0,runs=0', (phone,topic))
+            con.execute('INSERT INTO topic_state(phone,topic,unlocked) VALUES(?,?,1) ON CONFLICT(phone,topic) DO UPDATE SET unlocked=1,done=0,passed=0,best=0,attempts=0', (phone,topic))
         return jsonify(ok=True)
     run("INSERT OR IGNORE INTO topic_state(phone,topic) VALUES(?,?)", phone, topic)
     sql = {"life":"UPDATE topic_state SET attempts=max(0,attempts-1) WHERE phone=? AND topic=?", "unlock": "UPDATE topic_state SET unlocked=1 WHERE phone=? AND topic=?",
@@ -828,7 +785,7 @@ def submissions():
         conditions.append("s.phone=?")
         params.append(request.args["phone"])
     only = "WHERE " + " AND ".join(conditions) if conditions else ""
-    out = rows(f"""SELECT s.id,s.phone,s.topic,s.filename,s.stored,s.note,s.status,s.score,s.comment,s.created,u.name,u.photo
+    out = rows(f"""SELECT s.id,s.phone,s.topic,s.filename,s.stored,s.note,s.status,s.score,s.comment,s.created,u.name
                    FROM submissions s JOIN users u ON u.phone=s.phone {only}
                    ORDER BY (s.status='pending') DESC, s.id DESC LIMIT 60""", *params)
     for s in out:
@@ -888,16 +845,13 @@ def review(sid):
     approve = bool(d.get("approve"))
     comment = str(d.get("comment", "")).strip()[:300]
     score = max(0, min(100, int(d.get("score") or 0))) if approve else None
-    coins=score//10 if approve else None
-    db().execute("BEGIN IMMEDIATE")
-    if not db().execute("UPDATE submissions SET status=?, score=?, comment=?, reviewed=?,coins=? WHERE id=? AND status='pending'",
-        ("approved" if approve else "rejected", score, comment, now(),coins,sid)).rowcount: abort(409)
+    if not run("UPDATE submissions SET status=?, score=?, comment=?, reviewed=? WHERE id=? AND status='pending'",
+        "approved" if approve else "rejected", score, comment, now(), sid).rowcount: abort(409)
     if approve:
-        db().execute("""INSERT INTO topic_state(phone,topic,passed,done) VALUES(?,?,1,1)
-               ON CONFLICT(phone,topic) DO UPDATE SET done=1, passed=1""", (s["phone"], s["topic"]))
-        db().execute("INSERT INTO points(phone,delta,reason,created) VALUES(?,?,?,?)",
-            (s["phone"], coins, f"Amaliy ish: {s['topic']}", now()))
-    db().commit()
+        run("""INSERT INTO topic_state(phone,topic,passed,done) VALUES(?,?,1,1)
+               ON CONFLICT(phone,topic) DO UPDATE SET done=1, passed=1""", s["phone"], s["topic"])
+        run("INSERT INTO points(phone,delta,reason,created) VALUES(?,?,?,?)",
+            s["phone"], score, f"Amaliy ish: {s['topic']}", now())
     log_event("review", s["phone"], f"{s['topic']} ishi " + (f"qabul qilindi ({score} ball)" if approve else "qaytarildi"))
     return jsonify(ok=True)
 
@@ -1001,10 +955,15 @@ def audio_get(name):
         if not any(statuses.get(r["topic"],{}).get("status","locked")!="locked" for r in links):abort(403)
     return send_from_directory(UPLOADS, name)
 
+@app.get("/healthz")
+def healthz():
+    return jsonify(status="ok")
+
+
 @app.get("/")
 @app.get("/<path:path>")
 def frontend(path="index.html"):
-    if path in ("admin","admin/","login","login/"): path="index.html"
+    if path in ("admin","admin/"): path="index.html"
     if path.startswith("api/"): abort(404)
     root=BASE.parent/"frontend"/"dist"
     if re.fullmatch(r"assets/[a-zA-Z0-9_-]+\.(js|css)",path) and request.accept_encodings["gzip"] and (root/(path+".gz")).is_file():
